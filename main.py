@@ -3,14 +3,7 @@ import argparse
 import subprocess
 import collections
 
-# https://github.com/subutux/rmapy/pull/35
-import rmapy.const
-rmapy.const.AUTH_BASE_URL = "https://webapp-prod.cloud.remarkable.engineering"
-rmapy.const.BASE_URL = "https://internal.cloud.remarkable.com"
-rmapy.const.DEVICE_TOKEN_URL = rmapy.const.AUTH_BASE_URL + "/token/json/2/device/new"
-rmapy.const.USER_TOKEN_URL = rmapy.const.AUTH_BASE_URL + "/token/json/2/user/new"
-
-from rmapy.api import Client
+from remarkable import Remarkable, RemarkableAuthError, REGISTER_URL
 
 from sources.wapo import WapoSource
 from sources.nyt import NytSource
@@ -31,37 +24,34 @@ def parse_args():
     a.add_argument('--dry-run', action="store_true", help='Dry run only, do not upload')
     a.add_argument('--skip-fetch', action="store_true", help='Skip fetching as dry run')
     a.add_argument('--date', default=None, help='override the current day used to fetch newspapers, in YYYYMMDD format')
-    a.add_argument('--register-device-token', help='For initial authentication: device token')
+    a.add_argument('--register-device-token',
+                   help='For initial authentication: the 8-letter code from %s' % REGISTER_URL)
     a.add_argument('--relogin-command', help='Command to run when relogin is required to remarkable (e.g. send a notification)', default=None)
     return a.parse_args()
 
 
+def relogin(args):
+    if args.relogin_command:
+        subprocess.run(['/bin/bash', '-c', args.relogin_command])
+
+
 def main(args):
     try:
-        rm = Client()
-    except Exception as e:
-        if args.relogin_command:
-            subprocess.run(['/bin/bash', '-c', args.relogin_command])
-        raise e
-    if not rm.is_auth():
-        print("Not authenticated")
-        if args.register_device_token:
-            print("Using --register-device-token: '%s'" % args.register_device_token)
-            rm.register_device(args.register_device_token)
-            rm.renew_token()
-            if rm.is_auth():
-                print("Success!")
-            else:
-                print("Error -- still not authenticated")
-                exit(1)
-        else:
-            print("Please authenticate with --register-device-token")
-            print("Receive a token at https://my.remarkable.com/device/desktop/connect")
-            if args.relogin_command:
-                subprocess.run(['/bin/bash', '-c', args.relogin_command])
-            exit(1)
-
-    # From here, use the go client
+        rm = Remarkable()
+        rm.auth_if_needed(args.register_device_token)
+        # auth_if_needed only checks that a token exists; confirm it still works
+        # so a revoked token notifies now rather than failing mid-upload.
+        rm.verify_auth()
+    except RemarkableAuthError as e:
+        print("Authentication failed:", e)
+        relogin(args)
+        raise
+    except SystemExit:
+        relogin(args)
+        raise
+    except Exception:
+        relogin(args)
+        raise
 
     day = datetime.now()
     date = '{}{}{}'.format(day.year, '%02d'%day.month, '%02d'%day.day)
@@ -73,22 +63,18 @@ def main(args):
         src = sources[name](date, args.only_front)
         source_prefixes.append(src.name_prefix)
 
-    ls = subprocess.run(["rmapi", "-ni", "ls", args.folder], capture_output=True)
-    if ls.returncode != 0 and "directory doesn't exist" in str(ls.stderr):
+    try:
+        entries = rm.documents(args.folder)
+    except FileNotFoundError:
         print("Creating folder", args.folder)
-        mk = subprocess.run(["rmapi", "mkdir", args.folder], capture_output=True)
-        if mk.returncode != 0:
-            print("Couldn't create directory:", mk.stdout, mk.stderr)
-            exit(mk.returncode)
-    elif ls.returncode != 0:
-        print("Couldn't ls:", ls.stdout, ls.stderr)
-        exit(ls.returncode)
+        rm.mkdir(args.folder)
+        entries = []
 
-    files = ls.stdout.decode().splitlines()
-    files = list(map(lambda x: x.split('\t'), files))
-    files = list(filter(lambda x: x[0] == '[f]', files))
-    files = list(map(lambda x: x[1], files))
+    files = [e['visibleName'] for e in entries]
     print("Files on reMarkable in %s: %s" % (args.folder, files))
+
+    # visibleName -> id, so deletes can be addressed unambiguously by id
+    ids_for_name = {e['visibleName']: e['id'] for e in entries}
 
     dates_for = collections.defaultdict(set)
     for f in files:
@@ -118,10 +104,7 @@ def main(args):
 
         print("Writing to reMarkable", key, val)
 
-        write = subprocess.run(["rmapi", "-ni", "put", val, args.folder], capture_output=True)
-        if write.returncode != 0:
-            print("Couldn't write file:", write.stdout, write.stderr)
-            exit(write.returncode)
+        rm.put(val, args.folder)
 
     if args.max_days > -1:
         date_to_files = collections.defaultdict(set)
@@ -146,12 +129,15 @@ def main(args):
 
             if not args.dry_run:
                 for item in items_to_delete:
-                    rm = subprocess.run(["rmapi", "-ni", "rm", args.folder+"/"+item], capture_output=True)
-                    if rm.returncode != 0:
-                        print("Couldn't delete file:", rm.stdout, rm.stderr)
-                        exit(write.returncode)
-                    else:
-                        print("Deleted: {}".format(item))
+                    # Delete by id, taken from the listing of args.folder above:
+                    # this can only ever remove something we just enumerated in
+                    # the target folder, and is immune to duplicate names.
+                    item_id = ids_for_name.get(item)
+                    if not item_id:
+                        print("Skipping delete, not in listing: {}".format(item))
+                        continue
+                    rm.rm('id:' + item_id)
+                    print("Deleted: {}".format(item))
 
 
 
