@@ -2,12 +2,9 @@ import tempfile
 import pypdf
 import os
 
-try:
-    import primp
-    requests = primp.Client(impersonate='chrome_130')
-except ImportError:
-    print("Warning: primp not installed, using requests")
-    import requests
+from . import make_client
+
+requests = make_client()
 
 NYT_URL_PATH = os.getenv('NYT_URL_PATH', 'http://www.nytimes.com/images/{}/nytfrontpage/{}')
 

@@ -2,6 +2,7 @@
 import argparse
 import subprocess
 import collections
+import traceback
 
 from remarkable import Remarkable, RemarkableAuthError, REGISTER_URL
 
@@ -14,6 +15,10 @@ sources = {
     "wapo": WapoSource,
     "nyt": NytSource
 }
+
+
+class SourcesAllFailedError(Exception):
+    """Every source we tried to fetch raised, so the run produced nothing."""
 
 def parse_args():
     a = argparse.ArgumentParser(description="Writes daily newspaper PDFs to reMarkable cloud")
@@ -84,6 +89,8 @@ def main(args):
                 dates_for[pfx].add(sfx)
 
     pdfs = {}
+    attempted = []
+    failed = {}
     for name in args.sources:
         print(f'sources[{name=}]({date=}, {args.only_front=})')
         src = sources[name](date, args.only_front)
@@ -93,9 +100,27 @@ def main(args):
                 continue
         if not args.skip_fetch:
             print(f'get_pdf(sources[{name=}]({date=}, {args.only_front=}))')
-            pdf = src.get_pdf()
+            attempted.append(name)
+            # One broken source must not cost us the others: a publisher can
+            # pull a feed or change a format at any time, and that used to
+            # abort the whole run -- including the retention pass below --
+            # before a healthy source was even tried.
+            try:
+                pdf = src.get_pdf()
+            except Exception as e:
+                failed[name] = e
+                print("Source {} failed: {}: {}".format(name, type(e).__name__, e))
+                traceback.print_exc()
+                continue
             if pdf:
                 pdfs[src.name_prefix] = pdf
+
+    # Only a total washout is a run failure -- reported at the end of main() so
+    # that whatever did succeed still uploads and retention still runs.
+    all_failed = bool(attempted) and len(failed) == len(attempted)
+    if failed and not all_failed:
+        print("Continuing without {} of {} source(s): {}".format(
+            len(failed), len(attempted), ', '.join(sorted(failed))))
 
     for key, val in pdfs.items():
         if args.dry_run:
@@ -138,6 +163,12 @@ def main(args):
                         continue
                     rm.rm('id:' + item_id)
                     print("Deleted: {}".format(item))
+
+    if all_failed:
+        raise SourcesAllFailedError(
+            "all {} attempted source(s) failed: {}".format(
+                len(attempted),
+                ', '.join('{}: {}'.format(n, failed[n]) for n in sorted(failed))))
 
 
 
