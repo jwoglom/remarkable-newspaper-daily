@@ -16,7 +16,8 @@ FROM node:24-bookworm-slim AS rmapi
 # devDependencies, no git and no typecheck. --ignore-scripts belts-and-braces.
 #
 # >=12.0.1 is required: 12.0.0 breaks every upload with "toHex is not a function".
-ARG RMAPI_JS_VERSION=12.0.1
+# 12.0.2 writes its cache atomically and sets a corrupt one aside instead of failing.
+ARG RMAPI_JS_VERSION=12.0.2
 RUN npm install --prefix /opt/rmapi --ignore-scripts \
     "https://github.com/jwoglom/rmapi-js/releases/download/v${RMAPI_JS_VERSION}/jwoglom-rmapi-js-${RMAPI_JS_VERSION}.tgz"
 
